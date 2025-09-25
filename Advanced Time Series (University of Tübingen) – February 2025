@@ -1,0 +1,143 @@
+# finance_timeseries_AR_MA_ARMA_QML.R
+# Author: Ramdane Ibrahim
+# Context: Advanced Time Series (University of Tübingen) – February 2025
+#
+# Exercise (summary):
+# 1) Load a financial series, compute log-returns, plot.
+# 2) Show price moving-average (filter) vs MA(1) time-series model for returns.
+# 3) Estimate AR(1), AR(2) by ML; estimate AR(1) via OLS with Newey–West (QML idea).
+# 4) Estimate ARMA(1,1) by ML; compare AIC/BIC; run auto.arima.
+# 5) Produce a 20-day forecast from the preferred model and run basic diagnostics.
+#
+# Notes:
+# - Moving-average FILTER smooths prices; MA(q) MODEL is a stochastic model for returns.
+# - ML assumes Gaussian errors; CSS is an approximation; QML (robust SE) is safer under non-Gaussianity.
+# - Financial returns often show fat tails and volatility clustering.
+
+suppressPackageStartupMessages({
+  library(quantmod)    # market data
+  library(forecast)    # ARIMA/forecasting + diagnostics
+  library(TTR)         # moving averages on prices
+  library(ggplot2)     # plotting
+  library(lmtest)      # robust inference (coeftest)
+  library(sandwich)    # HAC covariance (Newey–West)
+})
+
+# ---------------------------
+# 1) Data & returns
+# ---------------------------
+set.seed(42)
+
+symbol <- "^GSPC" # S&P 500 (Yahoo Finance)
+from   <- "2015-01-01"
+
+# Robust download with fallback (simulated RW) if online fetch is unavailable
+ok <- TRUE
+tryCatch({
+  getSymbols(symbol, src = "yahoo", from = from, auto.assign = TRUE)
+}, error = function(e) { ok <<- FALSE })
+
+if (!ok) {
+  warning("Yahoo download failed; using simulated price series as fallback.")
+  n  <- 2600
+  e  <- rnorm(n, 0, 0.01)
+  px <- xts(exp(cumsum(e))*100, order.by = seq.Date(as.Date(from), by = "day", length.out = n))
+  colnames(px) <- "Close"
+} else {
+  px <- Cl(get(symbol))  # closing prices
+}
+
+# Daily log-returns (%)
+ret_xts <- na.omit(100 * diff(log(px)))
+ret_df  <- data.frame(date = index(ret_xts), ret = as.numeric(ret_xts))
+ret_ts  <- ts(ret_df$ret, frequency = 252)  # trading days
+
+# Visualise returns
+ggplot(ret_df, aes(date, ret)) +
+  geom_line() +
+  labs(title = paste0(symbol, " – Daily log-returns (%)"),
+       x = "Date", y = "Returns (%)")
+
+# ---------------------------
+# 2) Moving-average FILTER vs MA(1) MODEL
+# ---------------------------
+# (a) Moving-average filter on PRICES (smoothing)
+ma20 <- TTR::SMA(as.numeric(px), n = 20)
+ma_df <- data.frame(date = index(px),
+                    price = as.numeric(px),
+                    ma20  = ma20)
+
+ggplot(ma_df, aes(date, price)) +
+  geom_line() +
+  geom_line(aes(y = ma20), linewidth = 0.6) +
+  labs(title = "Closing prices with 20-day moving average (filter)",
+       x = "Date", y = "Price")
+
+# (b) MA(1) stochastic model for RETURNS
+fit_MA1_ML  <- arima(ret_ts, order = c(0,0,1), method = "ML")   # exact ML (Gaussian)
+fit_MA1_CSS <- arima(ret_ts, order = c(0,0,1), method = "CSS")  # CSS approx
+
+# ---------------------------
+# 3) AR models: ML and QML (robust SE)
+# ---------------------------
+fit_AR1 <- arima(ret_ts, order = c(1,0,0), method = "ML")
+fit_AR2 <- arima(ret_ts, order = c(2,0,0), method = "ML")
+
+# QML illustration: AR(1) via OLS + Newey–West robust SE
+y      <- as.numeric(ret_ts)
+y_l1   <- c(NA, head(y, -1))
+ols_df <- na.omit(data.frame(y = y, y_l1 = y_l1))
+mod_AR1_OLS <- lm(y ~ y_l1, data = ols_df)
+qml_AR1     <- coeftest(mod_AR1_OLS, vcov = NeweyWest(mod_AR1_OLS, lag = 10, prewhite = FALSE, adjust = TRUE))
+
+# ---------------------------
+# 4) ARMA and model selection
+# ---------------------------
+fit_ARMA11 <- arima(ret_ts, order = c(1,0,1), method = "ML")
+
+fit_auto <- auto.arima(ret_ts, seasonal = FALSE, stepwise = FALSE, approximation = FALSE)
+
+# Compare AIC/BIC
+cmp <- data.frame(
+  model = c("MA(1) ML","MA(1) CSS","AR(1) ML","AR(2) ML","ARMA(1,1) ML","auto.arima"),
+  AIC   = c(AIC(fit_MA1_ML), AIC(fit_MA1_CSS), AIC(fit_AR1), AIC(fit_AR2),
+            AIC(fit_ARMA11), AIC(fit_auto)),
+  BIC   = c(BIC(fit_MA1_ML), BIC(fit_MA1_CSS), BIC(fit_AR1), BIC(fit_AR2),
+            BIC(fit_ARMA11), BIC(fit_auto))
+)
+cmp[order(cmp$AIC), ]
+
+# ---------------------------
+# 5) Forecasting & diagnostics
+# ---------------------------
+fc <- forecast(fit_auto, h = 20)
+autoplot(fc) +
+  labs(title = "20-day forecast – selected ARIMA model",
+       x = "Horizon", y = "Returns (%)")
+
+# Residual diagnostics for the selected model
+checkresiduals(fit_auto)
+
+# ---------------------------
+# 6) Print main results & short interpretation notes
+# ---------------------------
+cat("\n=== MODEL ESTIMATES ===\n")
+cat("\nMA(1) ML:\n");  print(fit_MA1_ML)
+cat("\nMA(1) CSS:\n"); print(fit_MA1_CSS)
+cat("\nAR(1) ML:\n");  print(fit_AR1)
+cat("\nAR(2) ML:\n");  print(fit_AR2)
+cat("\nARMA(1,1) ML:\n");  print(fit_ARMA11)
+cat("\nAR(1) QML (OLS + Newey–West):\n"); print(qml_AR1)
+
+cat("
+--- NOTES ---
+• Moving-average FILTER vs MA(q) MODEL:
+  - Filter smooths PRICES; MA(q) is a stochastic model for RETURNS (y_t = μ + ε_t + θ ε_{t-1} + ...).
+• AR vs MA vs ARMA:
+  - AR(p): dynamics from past values; MA(q): dynamics from past shocks; ARMA: both.
+• Estimation:
+  - ML assumes Gaussian errors (exact likelihood); CSS is an approximation; QML keeps consistency
+    under non-Gaussian errors if robust SE are used (e.g., Newey–West).
+• Finance:
+  - Returns often display fat tails & volatility clustering; robust/QML SE (or GARCH) are advisable.
+")
